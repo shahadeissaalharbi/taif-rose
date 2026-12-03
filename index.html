@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>وردة الطائف</title>
+<style>
+/*
+VOICE: tender, quiet, one glowing object in the dark
+IDEA: a botanical light-drawing — a rose traced in points and lines (WebGL)
+PICTURE: a 3D Taif rose that blooms open, slowly turning, full screen
+COLOUR and TYPE: black ground, rose pinks to deep crimson, green stem; Tajawal
+LAYOUT: rose fills the screen, small caption at the bottom
+*/
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:"Tajawal",system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+.cap{position:fixed;left:0;right:0;bottom:22px;text-align:center;color:#ffd6e2;pointer-events:none}
+.cap h1{margin:0;font-weight:300;font-size:22px;opacity:.9}
+.cap p{margin:6px 0 0;font-size:13px;opacity:.55}
+#err{position:fixed;inset:0;display:none;place-items:center;color:#ffd6e2;font-size:16px;text-align:center;padding:24px}
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400&display=swap">
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="err">متصفحك ما يدعم WebGL، جرّبي Chrome أو Safari.</div>
+<div class="cap"><h1>وردة الطائف · Taif Rose</h1><p>اسحبي لتدويرها · انقري لتتفتّح من جديد</p></div>
+<script>
+{
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, premultipliedAlpha: false });
+if (!gl) { document.getElementById('err').style.display = 'grid'; throw new Error('no webgl'); }
+
+// ---------- أدوات رياضية ----------
+let seed = 20261203;                       // ثابت: نفس الوردة كل مرة
+const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const ease = t => 1 - Math.pow(1 - clamp(t), 3);
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const LIGHT = norm([-0.35, 0.55, 0.78]);
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// ---------- الشيدرز (تشتغل على كرت الشاشة) ----------
+const VS = `
+attribute vec3 aPos; attribute vec4 aCol; attribute float aSize;
+uniform float uRy, uRx, uS; uniform vec2 uRes;
+varying vec4 vCol;
+void main(){
+  float cy=cos(uRy), sy=sin(uRy), cx=cos(uRx), sx=sin(uRx);
+  float X = aPos.x*cy + aPos.z*sy;
+  float Z0 = -aPos.x*sy + aPos.z*cy;
+  float Y = aPos.y*cx - Z0*sx;
+  float Z = aPos.y*sx + Z0*cx;
+  float k = 5.0/(5.0 - Z);                       // منظور
+  gl_Position = vec4(2.0*X*uS*k/uRes.x, 0.1 + 2.0*(Y+0.85)*uS*k/uRes.y, 0.0, 1.0);
+  gl_PointSize = aSize*k;
+  vCol = vec4(aCol.rgb, aCol.a*clamp(k*k*0.9,0.3,1.4));
+}`;
+const FS = `
+precision mediump float;
+varying vec4 vCol; uniform float uPt;
+void main(){
+  float a = 1.0;
+  if(uPt > 0.5){ float r = length(gl_PointCoord-0.5); a = smoothstep(0.5, 0.0, r); a *= a; }
+  gl_FragColor = vec4(vCol.rgb*vCol.a*a, 1.0);   // جمع ضوئي (additive)
+}`;
+function shader(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const A = { pos: gl.getAttribLocation(prog, 'aPos'), col: gl.getAttribLocation(prog, 'aCol'), size: gl.getAttribLocation(prog, 'aSize') };
+const U = { ry: gl.getUniformLocation(prog, 'uRy'), rx: gl.getUniformLocation(prog, 'uRx'), s: gl.getUniformLocation(prog, 'uS'),
+            res: gl.getUniformLocation(prog, 'uRes'), pt: gl.getUniformLocation(prog, 'uPt') };
+gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+gl.clearColor(0, 0, 0, 1);
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.floor(innerWidth * DPR); H = Math.floor(innerHeight * DPR);
+  cv.width = W; cv.height = H; gl.viewport(0, 0, W, H);
+}
+addEventListener('resize', resize); resize();
+
+// ---------- مخازن الرؤوس: x,y,z, r,g,b,a, size ----------
+const STRIDE = 8;
+const PT = new Float32Array(900000), LN = new Float32Array(1400000);
+let np = 0, nl = 0;
+function pt(p, r, g, b, a, s) { const o = np * STRIDE; PT[o]=p[0];PT[o+1]=p[1];PT[o+2]=p[2];PT[o+3]=r;PT[o+4]=g;PT[o+5]=b;PT[o+6]=a;PT[o+7]=s; np++; }
+function ln(p, q, r, g, b, a) {
+  let o = nl * STRIDE; LN[o]=p[0];LN[o+1]=p[1];LN[o+2]=p[2];LN[o+3]=r;LN[o+4]=g;LN[o+5]=b;LN[o+6]=a;LN[o+7]=1; nl++;
+  o = nl * STRIDE; LN[o]=q[0];LN[o+1]=q[1];LN[o+2]=q[2];LN[o+3]=r;LN[o+4]=g;LN[o+5]=b;LN[o+6]=a;LN[o+7]=1; nl++;
+}
+
+// ---------- البتلات: من الداخل للخارج ----------
+const LAYERS = [
+  { n: 5, L: .42, open: .05, curl: .30, W: .20, cup: .9,  col: [.80, .05, .25] },
+  { n: 6, L: .58, open: .22, curl: .50, W: .26, cup: .8,  col: [.90, .12, .33] },
+  { n: 7, L: .74, open: .45, curl: .80, W: .32, cup: .7,  col: [.98, .22, .45] },
+  { n: 8, L: .88, open: .75, curl: 1.10, W: .36, cup: .55, col: [1.0, .36, .56] },
+  { n: 9, L: 1.0, open: 1.05, curl: 1.40, W: .40, cup: .45, col: [1.0, .48, .66] },
+];
+const PETALS = [];
+LAYERS.forEach((ly, li) => {
+  for (let i = 0; i < ly.n; i++) PETALS.push({
+    ...ly, li,
+    az: i / ly.n * TAU + li * .63 + (rand() - .5) * .25,
+    L: ly.L * (.92 + rand() * .16),
+    ph: rand() * TAU,
+    delay: (LAYERS.length - 1 - li) * .18 + rand() * .1,   // الخارجية تتفتح أول
+  });
+});
+
+const NU = 48, NV = 21;
+// شبكة نقاط البتلة حسب درجة التفتح b (من 0 إلى 1)
+function petal(p, b) {
+  const g = [];
+  const phi0 = .04 + p.open * b, curl = p.curl * b;
+  const step = p.L / NU, ca = Math.cos(p.az), sa = Math.sin(p.az);
+  let r = .03, z = 0;
+  for (let i = 0; i <= NU; i++) {
+    const u = i / NU, ph = phi0 + curl * u * u;
+    const w = p.W * Math.pow(Math.sin(Math.PI * Math.pow(Math.max(u, .001), .75)), .7) * (.55 + .45 * b);
+    const nr = -Math.cos(ph), nz = Math.sin(ph);          // اتجاه داخل الوردة
+    const row = [];
+    for (let j = 0; j < NV; j++) {
+      const v = j / (NV - 1) * 2 - 1;
+      const off = w * (p.cup * v * v * .7 + .06 * Math.sin(v * 5 + p.ph + u * 6) * u * u);  // تقعّر + تموّج الحافة
+      const rr = r + nr * off, zz = z + nz * off, side = v * w;
+      row.push([ca * rr - sa * side, zz, sa * rr + ca * side]);
+    }
+    g.push(row);
+    r += Math.sin(ph) * step; z += Math.cos(ph) * step;
+  }
+  return g;
+}
+
+// يرسم أي شبكة (بتلة أو ورقة) كنقاط + خطوط، مع إضاءة من اتجاه الضوء
+function emit(g, colAt, stride, size, lineA) {
+  const nu = g.length, nv = g[0].length;
+  const sh = [];
+  for (let i = 0; i < nu; i++) {
+    const row = [];
+    for (let j = 0; j < nv; j++) {
+      const a = g[Math.min(i + 1, nu - 1)][j], b = g[Math.max(i - 1, 0)][j];
+      const c = g[i][Math.min(j + 1, nv - 1)], d = g[i][Math.max(j - 1, 0)];
+      const n = norm(cross([a[0]-b[0], a[1]-b[1], a[2]-b[2]], [c[0]-d[0], c[1]-d[1], c[2]-d[2]]));
+      const s = .3 + .7 * Math.abs(n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+      const col = colAt(i / (nu - 1), j / (nv - 1));
+      const e = (j === 0 || j === nv - 1) ? 1.35 : 1;    // الحواف أسطع
+      row.push([col[0] * s * e, col[1] * s * e, col[2] * s * e]);
+      pt(g[i][j], row[j][0], row[j][1], row[j][2], .55, size * DPR * e);
+    }
+    sh.push(row);
+  }
+  for (let j = 0; j < nv; j += stride) {               // عروق طولية
+    const edge = j === 0 || j === nv - 1;
+    for (let i = 0; i < nu - 1; i++) { const c = sh[i][j]; ln(g[i][j], g[i + 1][j], c[0], c[1], c[2], edge ? lineA * 2 : lineA); }
+  }
+  if (nv - 1 !== Math.floor((nv - 1) / stride) * stride) {
+    const j = nv - 1;
+    for (let i = 0; i < nu - 1; i++) { const c = sh[i][j]; ln(g[i][j], g[i + 1][j], c[0], c[1], c[2], lineA * 2); }
+  }
+  for (let i = 3; i < nu; i += 5) {                    // خطوط عرضية
+    for (let j = 0; j < nv - 1; j++) { const c = sh[i][j]; ln(g[i][j], g[i][j + 1], c[0], c[1], c[2], lineA * .8); }
+  }
+}
+
+// ---------- الساق والأوراق ----------
+const STEM = [];
+for (let i = 0; i <= 80; i++) { const t = i / 80; STEM.push([.12 * Math.sin(t * 2.2), -t * 2.3, .06 * Math.sin(t * 3.1)]); }
+function leaf(base, az, up, L, Wd) {
+  const g = [], ca = Math.cos(az), sa = Math.sin(az);
+  for (let i = 0; i <= 28; i++) {
+    const u = i / 28, w = Wd * Math.sin(Math.PI * Math.pow(u, .8));
+    const out = u * L, lift = u * L * up - .25 * u * u * L, row = [];
+    for (let j = 0; j < 13; j++) {
+      const v = j / 12 * 2 - 1, side = v * w, droop = -.12 * v * v * w;
+      row.push([base[0] + ca * out - sa * side, base[1] + lift + droop, base[2] + sa * out + ca * side]);
+    }
+    g.push(row);
+  }
+  return g;
+}
+const LEAVES = [leaf(STEM[40], .4, .7, .62, .17), leaf(STEM[58], 3.3, .6, .55, .15)];
+const SEPALS = [];
+for (let i = 0; i < 5; i++) SEPALS.push(leaf([0, -.02, 0], i / 5 * TAU + .3, -.9, .28, .05));
+const green = (u, v) => [.35 + .25 * u, .85 - .1 * u, .45];
+
+// غبار طلع يطفو
+const DUST = Array.from({ length: 160 }, () => ({ x: (rand() - .5) * 4, y: rand() * 4 - 2.6, z: (rand() - .5) * 4, s: .002 + rand() * .004, a: rand() * TAU }));
+
+// ---------- التحكم ----------
+let ry = .6, rx = .32, vy = 0, drag = null, moved = 0, t0 = performance.now();
+cv.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; moved = 0; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  moved += Math.abs(dx) + Math.abs(dy);
+  vy = dx * .005; ry += vy; rx = clamp(rx + dy * .004, -.4, 1.1);
+  drag = { x: e.clientX, y: e.clientY };
+});
+cv.addEventListener('pointerup', () => { if (moved < 6) t0 = performance.now(); drag = null; });
+
+// ---------- الرسم ----------
+const bufP = gl.createBuffer(), bufL = gl.createBuffer();
+function bind(buf, data, n) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * STRIDE), gl.DYNAMIC_DRAW);
+  const B = 4 * STRIDE;
+  gl.enableVertexAttribArray(A.pos); gl.vertexAttribPointer(A.pos, 3, gl.FLOAT, false, B, 0);
+  gl.enableVertexAttribArray(A.col); gl.vertexAttribPointer(A.col, 4, gl.FLOAT, false, B, 12);
+  gl.enableVertexAttribArray(A.size); gl.vertexAttribPointer(A.size, 1, gl.FLOAT, false, B, 28);
+}
+
+function frame(now) {
+  const t = (now - t0) / 1000;
+  if (!drag && !reduce) { ry += .0035 + vy; vy *= .95; }
+  np = 0; nl = 0;
+
+  // هالة ناعمة خلف الوردة (نقطة كبيرة جداً)
+  pt([0, .45, 0], 1, .25, .5, .10, Math.min(W, H) * .9);
+
+  // الساق
+  for (let i = 0; i < STEM.length; i++) {
+    pt(STEM[i], .45, .9, .55, .7, 2.6 * DPR);
+    if (i) ln(STEM[i - 1], STEM[i], .45, .9, .55, .6);
+  }
+  LEAVES.forEach(g => emit(g, green, 2, 2.2, .22));
+  SEPALS.forEach(g => emit(g, green, 3, 2, .2));
+
+  // البتلات
+  for (const p of PETALS) {
+    const b = reduce ? 1 : ease((t - p.delay) / 2.6);
+    const c = p.col;
+    emit(petal(p, b), (u, v) => [1 + (c[0] - 1) * u, .88 + (c[1] - .88) * u, .92 + (c[2] - .92) * u], 2, 2.4, .16);
+  }
+
+  // غبار الطلع
+  for (const d of DUST) {
+    if (!reduce) { d.y += d.s; d.a += .01; if (d.y > 1.6) d.y = -2.6; }
+    pt([d.x + Math.sin(d.a) * .05, d.y, d.z], 1, .85, .92, .5, 2.6 * DPR);
+  }
+
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.uniform1f(U.ry, ry); gl.uniform1f(U.rx, rx);
+  gl.uniform1f(U.s, Math.min(W, H) * .26); gl.uniform2f(U.res, W, H);
+  gl.uniform1f(U.pt, 0); bind(bufL, LN, nl); gl.drawArrays(gl.LINES, 0, nl);
+  gl.uniform1f(U.pt, 1); bind(bufP, PT, np); gl.drawArrays(gl.POINTS, 0, np);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
